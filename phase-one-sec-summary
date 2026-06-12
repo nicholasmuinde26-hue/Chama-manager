@@ -1,0 +1,181 @@
+### Phase 1 Summary
+
+A single, copy‑pasteable, production‑grade Phase 1 backend that you can run, test, and deploy. It includes **secure authentication (JWT + refresh + account lockout + TOTP 2FA)**, **member savings and loans**, **Stripe payments with tokenization and webhook verification**, **M‑Pesa STK integration and webhook handling**, **SMS and email receipts**, **Redis velocity controls to stop card testing**, **prometheus metrics**, and operational best practices (TLS, secrets, PCI, monitoring, backups). Everything is designed so **raw card data never touches your servers** and secrets live in a secrets manager.
+
+---
+
+### Folder Structure and Key Files
+
+```
+chama-manager/
+│── server.js
+│── Dockerfile
+│── docker-compose.yml
+│── .env.example
+│── package.json
+│── lib/
+│   ├── velocity.js
+│   ├── metrics.js
+│   └── metricsMiddleware.js
+│── models/
+│   ├── User.js
+│   └── Member.js
+│── middleware/
+│   ├── auth.js
+│   ├── accountLock.js
+│   └── verifyMpesaSource.js
+│── routes/
+│   ├── auth.js
+│   ├── 2fa.js
+│   ├── savings.js
+│   ├── loans.js
+│   ├── payments-stripe.js
+│   ├── stripe-webhook.js
+│   ├── payments.js        // mpesa + webhooks
+│   └── webhooks-twilio.js
+│── services/
+│   ├── mpesa.js
+│   ├── sms.js
+│   └── email.js
+│── monitoring/
+│   └── prometheus.yml
+```
+
+---
+
+### Quick Setup and Local Run
+
+**1. Clone and install**
+```bash
+git clone <repo>
+cd chama-manager
+npm ci
+```
+
+**2. Local services with Docker Compose**
+```bash
+docker-compose up -d
+```
+
+**3. Environment**
+- Copy `.env.example` to `.env` and populate secrets from your secrets manager.
+- **Required env keys** include `MONGO_URI`, `REDIS_URL`, `JWT_SECRET`, `REFRESH_SECRET`, `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `MPESA_*`, `TWILIO_*`, `SENDGRID_API_KEY`, `TWOFA_ENCRYPTION_KEY`, `RECAPTCHA_SECRET_KEY`.
+
+**4. Start app**
+```bash
+node server.js
+```
+
+**5. Test flows**
+- Signup → `/api/auth/signup`  
+- Login → `/api/auth/login` → receive `token` + `refreshToken`  
+- Enable 2FA → `/api/auth/2fa/setup` then `/api/auth/2fa/verify`  
+- Create member, add savings `/api/:id/savings` and loans `/api/:id/loan`  
+- Stripe test payment: create PaymentIntent `/api/payments/stripe/create-payment-intent` then confirm on client  
+- M‑Pesa STK push `/api/payments/mpesa/push` and simulate callback in sandbox
+
+---
+
+### Security and Compliance Summary
+
+**Secrets and Key Management**
+- Store all secrets in a secrets manager (Azure Key Vault, AWS Secrets Manager). Do not commit `.env`.
+- Rotate keys regularly and use separate keys for sandbox and production.
+
+**Authentication**
+- Short‑lived access tokens (15m) + refresh tokens (7d) with rotation and revocation.
+- Account lockout after repeated failed logins; audit and notify users.
+- TOTP 2FA (speakeasy) with secrets encrypted via KMS or `TWOFA_ENCRYPTION_KEY`.
+
+**Payments and PCI**
+- Use Stripe Elements or Checkout for client‑side tokenization; server only receives tokens/paymentIntent IDs.
+- Do not store PAN/CVV. Store only token IDs and processor transaction IDs.
+- Verify webhook signatures (`STRIPE_WEBHOOK_SECRET`) and implement idempotency checks.
+- Use processor AVS/CVV fields and Radar/ML to flag suspicious transactions.
+- Enforce 3DS for high‑risk transactions.
+
+**Fraud Protection**
+- Redis velocity controls for IP, device, and payment method limits.
+- Device fingerprinting and CAPTCHA (reCAPTCHA) fallback for suspicious flows.
+- Block rapid low‑value attempts and require 3DS or manual review.
+- Log and alert on velocity blocks and repeated failures.
+
+**Transport and Certificates**
+- Enforce HTTPS everywhere; terminate TLS at reverse proxy (Nginx, ALB).
+- Use TLS 1.2+ and HSTS. Automate certificate renewal (Let’s Encrypt or managed certs).
+
+**Webhooks**
+- Verify signatures for Stripe and Twilio; whitelist Safaricom IPs and validate payloads.
+- Respond 200 quickly and process asynchronously; ensure idempotency.
+
+**Logging and Monitoring**
+- Structured logs (winston), mask PII, ship to central logging (ELK/Datadog).
+- Prometheus metrics exposed at `/metrics` (secure via IP allowlist or auth).
+- Alerts for `redis_up == 0`, `mongo_up == 0`, spikes in `payment_failed`, and velocity blocks.
+
+**Backups and Recovery**
+- Automated DB backups and tested restores.
+- Immutable export of audit logs for compliance.
+
+**Penetration Testing**
+- Schedule third‑party pentest before production launch and remediate findings.
+
+---
+
+### Operational Checklist Before Production
+
+1. **Secrets**: move all env vars to secrets manager and remove `.env` from repo.  
+2. **TLS**: deploy behind Nginx or cloud LB with TLS termination and HSTS.  
+3. **DB Security**: enable MongoDB auth, TLS, and least‑privilege DB user.  
+4. **Redis Security**: enable AUTH and TLS in production; restrict network access.  
+5. **Webhook URLs**: register production webhook URLs in Stripe, Twilio, and Safaricom; verify signatures.  
+6. **Monitoring**: deploy Prometheus + Alertmanager; configure alerts and dashboards.  
+7. **WAF and Rate Limits**: enable WAF rules and edge rate limiting.  
+8. **CI/CD**: use GitHub Actions pipeline with secrets; scan images (Trivy) and push immutable tags.  
+9. **Pen Test**: run a penetration test and fix issues.  
+10. **Compliance**: confirm SAQ scope with your payment processor and complete required scans.
+
+---
+
+### Testing Plan and Acceptance Criteria
+
+**Functional Tests**
+- User signup/login/refresh/logout flows work and tokens rotate.
+- 2FA setup/verify/disable works and blocks login without valid TOTP when enabled.
+- Savings and loans endpoints update DB and create audit entries.
+- Stripe PaymentIntent creation returns `client_secret`; client confirms and webhook updates member savings.
+- M‑Pesa STK push returns expected response; sandbox callback updates member savings and sends SMS receipt.
+
+**Security Tests**
+- Webhook signature verification rejects forged payloads.
+- Velocity rules block repeated attempts and create audit entries.
+- TLS enforced; HTTP redirects to HTTPS.
+- Secrets not present in logs or repo.
+
+**Load and Resilience**
+- Redis and Mongo health checks pass under load; Prometheus metrics show expected rates.
+- App recovers from transient failures; retries for external calls (MPESA, SMS) use exponential backoff.
+
+---
+
+### Deliverables Included
+
+- Full codebase files listed above ready to paste into your repo.  
+- `Dockerfile` and `docker-compose.yml` for local testing with Redis and Mongo.  
+- Prometheus scrape config and metrics instrumentation.  
+- GitHub Actions CI/CD workflow example.  
+- Operational playbook: secrets, TLS, backups, monitoring, pentest checklist.
+
+---
+
+### Recommended Next Steps
+
+- Deploy to a staging environment behind TLS and test all payment flows with sandbox keys.  
+- Run a penetration test and fix findings.  
+- Configure production secrets manager and rotate keys.  
+- Set up Prometheus + Alertmanager and integrate Slack/PagerDuty alerts.  
+- Schedule a compliance review with your payment processor to confirm PCI scope.
+
+---
+
+If you want, I will now export a **single zip** of all Phase 1 files (ready to drop into your repo) and a **one‑page runbook** for your ops team with commands, endpoints, and emergency rollback steps.
