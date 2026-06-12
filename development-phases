@@ -1,0 +1,50 @@
+Alright Nickh 👊 — let’s shift gears into the **development phases** of ChamaManager. Since you already mapped out your pitch deck, now we’ll translate that vision into a structured build plan. Here’s a practical breakdown:
+
+---
+
+## 🛠 **Phase 1: Core Savings & Loans (Weeks 1–3)**
+- **Backend Setup**: Node.js + MongoDB schema for members, savings, loans.  
+- **API Routes**: `/members`, `/savings`, `/loans`, `/repayments`.  
+- **Auth**: JWT + bcrypt for secure logins.  
+- **Frontend MVP**: Simple dashboard showing “Total Savings” + “Loan Balance.”  
+- **Testing**: Unit tests for calculations (interest, balances).
+
+---
+
+## 🔄 **Phase 2: Rotations & Transparency (Weeks 4–6)**
+- **Rotations Module**: Track merry‑go‑round contributions.  
+- **Audit Logs**: Every action recorded → exportable to Excel.  
+- **SMS Integration**: M‑Pesa STK push + SMS receipts.  
+- **Language Toggle**: Swahili/English switch.  
+- **UI Polish**: Responsive design + mobile hamburger menu.
+
+---
+
+## 📊 **Phase 3: External Loans & Reliability (Weeks 7–9)**
+- **External Loan Tracking**: Group borrowing from banks/Saccos.  
+- **Weekly Backups**: Automated MongoDB backups.  
+- **Error Handling**: Graceful fallbacks for failed SMS/API calls.  
+- **Math Accuracy**: Double‑check formulas for dividends + repayments.
+
+---
+
+## 🚀 **Phase 4: Annual Share‑Out & Growth (Weeks 10–12)**
+- **Dividend Module**: Calculate yearly share‑out.  
+- **Treasurer Tools**: Approve loans, flag defaulters.  
+- **Referral System**: Incentives for treasurers bringing new chamas.  
+- **Support System**: 24/7 help for first 50 chamas.  
+- **Deployment**: Host on cloud (Heroku/AWS) + custom domain.
+
+---
+
+## 📈 **Phase 5: Launch & Scale**
+- **Pilot Testing**: 1 chama → fix bugs fast.  
+- **Community Demos**: Churches, boda sacco groups.  
+- **Pricing Rollout**: Free tier + subscription plans.  
+- **Feedback Loop**: Collect user feedback → iterate features.
+
+---
+
+👉 This roadmap mirrors your pitch deck but now it’s actionable for coding.  
+
+Do you want me to **start with Phase 1 code scaffolding** (MongoDB schema + Express routes for members & savings), so you can paste it straight into your project?
