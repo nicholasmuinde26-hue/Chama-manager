@@ -1,0 +1,516 @@
+Below is a complete, ready‑to‑drop set of **Phase 1 additions** that implement the five items you asked for: **(1) Stripe integration (already added)**, **(2) Redis velocity (already added)**, **(3) TOTP 2FA endpoints + client flow**, **(4) webhook signature verification for Twilio and Safaricom**, and **(5) 3DS enforcement + reCAPTCHA fallback**. I include code files, wiring instructions, and operational/security notes so you can paste these into your existing Phase 1 codebase and deploy safely.
+
+---
+
+### What I’m delivering
+- **Server code**: TOTP 2FA routes, reCAPTCHA verification middleware, Twilio webhook signature verification, Safaricom callback verification pattern, 3DS enforcement hooks.
+- **Client code**: React components for Stripe Elements checkout and TOTP setup/verify.
+- **Integration notes**: how to wire files into `server.js`, environment variables, and operational security checklist.
+- **Monitoring and testing tips**: metrics, alerts, and test card/OTP flows.
+
+---
+
+## 1 TOTP Two Factor Authentication server code
+
+**File** `routes/2fa.js` — add to `routes/` and wire under `/api/auth` (protected where needed).
+
+```js
+// routes/2fa.js
+const express = require('express');
+const speakeasy = require('speakeasy');
+const qrcode = require('qrcode');
+const crypto = require('crypto');
+const { body, validationResult } = require('express-validator');
+const User = require('../models/User');
+const router = express.Router();
+
+// Helper: encrypt/decrypt 2FA secret (use KMS in production)
+const ALGO = 'aes-256-gcm';
+const KEY = Buffer.from(process.env.TWOFA_ENCRYPTION_KEY || 'replace_with_32_byte_key________', 'utf8');
+
+function encryptSecret(plain) {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv(ALGO, KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(plain, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('hex')}.${tag.toString('hex')}.${encrypted.toString('hex')}`;
+}
+
+function decryptSecret(payload) {
+  const [ivHex, tagHex, encHex] = payload.split('.');
+  const iv = Buffer.from(ivHex, 'hex');
+  const tag = Buffer.from(tagHex, 'hex');
+  const encrypted = Buffer.from(encHex, 'hex');
+  const decipher = crypto.createDecipheriv(ALGO, KEY, iv);
+  decipher.setAuthTag(tag);
+  const decrypted = Buffer.concat([decipher.update(encrypted), decipher.final()]);
+  return decrypted.toString('utf8');
+}
+
+// Generate TOTP secret and QR (requires authenticated user)
+router.post('/setup', async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const user = await User.findById(userId);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    const secret = speakeasy.generateSecret({ length: 20, name: `ChamaManager (${user.phone})` });
+    const encrypted = encryptSecret(secret.base32);
+
+    // Save encrypted secret temporarily; only enable after verification
+    user.twoFASecret = encrypted;
+    await user.save();
+
+    const qr = await qrcode.toDataURL(secret.otpauth_url);
+    res.json({ qr, secret: secret.base32 });
+  } catch (err) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Verify TOTP and enable 2FA
+router.post('/verify', [
+  body('token').trim().notEmpty()
+], async (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+  try {
+    const userId = req.user.id;
+    const { token } = req.body;
+    const user = await User.findById(userId);
+    if (!user || !user.twoFASecret) return res.status(400).json({ error: '2FA not setup' });
+
+    const secret = decryptSecret(user.twoFASecret);
+    const verified = speakeasy.totp.verify({ secret, encoding: 'base32', token, window: 1 });
+
+    if (!verified) return res.status(401).json({ error: 'Invalid token' });
+
+    user.twoFAEnabled = true;
+    await user.save();
+    res.json({ message: '2FA enabled' });
+  } catch (err) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Disable 2FA (require re-authentication)
+router.post('/disable', [
+  body('token').trim().notEmpty()
+], async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const { token } = req.body;
+    const user = await User.findById(userId);
+    if (!user || !user.twoFASecret) return res.status(400).json({ error: '2FA not setup' });
+
+    const secret = decryptSecret(user.twoFASecret);
+    const verified = speakeasy.totp.verify({ secret, encoding: 'base32', token, window: 1 });
+    if (!verified) return res.status(401).json({ error: 'Invalid token' });
+
+    user.twoFAEnabled = false;
+    user.twoFASecret = null;
+    await user.save();
+    res.json({ message: '2FA disabled' });
+  } catch (err) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+module.exports = router;
+```
+
+**Wire into `server.js`**
+```js
+const twoFaRoutes = require('./routes/2fa');
+app.use('/api/auth/2fa', authMiddleware, twoFaRoutes);
+```
+
+**Env**
+```
+TWOFA_ENCRYPTION_KEY=32_byte_secret_here_replace_in_prod
+```
+
+**Notes**
+- In production, use a KMS (Azure Key Vault / AWS KMS) to encrypt/decrypt `twoFASecret` rather than a local key.
+- Provide backup codes (generate and store hashed) for account recovery — implement similarly if needed.
+
+---
+
+## 2 TOTP client flow React components
+
+**File** `src/components/TwoFactorSetup.jsx`
+
+```jsx
+import React, { useState } from 'react';
+import axios from 'axios';
+
+export default function TwoFactorSetup({ token }) {
+  const [qr, setQr] = useState(null);
+  const [secret, setSecret] = useState(null);
+  const [code, setCode] = useState('');
+
+  async function startSetup() {
+    const res = await axios.post('/api/auth/2fa/setup', {}, { headers: { Authorization: `Bearer ${token}` } });
+    setQr(res.data.qr);
+    setSecret(res.data.secret);
+  }
+
+  async function verify() {
+    const res = await axios.post('/api/auth/2fa/verify', { token: code }, { headers: { Authorization: `Bearer ${token}` } });
+    alert(res.data.message);
+  }
+
+  return (
+    <div>
+      <button onClick={startSetup}>Start 2FA Setup</button>
+      {qr && <img src={qr} alt="2FA QR" />}
+      {secret && <div>Secret: {secret}</div>}
+      <input value={code} onChange={e => setCode(e.target.value)} placeholder="Enter code from app" />
+      <button onClick={verify}>Verify</button>
+    </div>
+  );
+}
+```
+
+**Notes**
+- Encourage users to scan QR with Authenticator apps (Google Authenticator, Authy).
+- Do not show secret in logs; show only over secure channel.
+
+---
+
+## 3 Webhook signature verification for Twilio and Safaricom
+
+### Twilio signature verification
+
+**File** `routes/webhooks-twilio.js`
+
+```js
+// routes/webhooks-twilio.js
+const express = require('express');
+const twilio = require('twilio');
+const Member = require('../models/Member');
+const router = express.Router();
+
+const TWILIO_AUTH_TOKEN = process.env.TWILIO_AUTH_TOKEN;
+
+router.post('/twilio/sms', express.urlencoded({ extended: false }), async (req, res) => {
+  const signature = req.headers['x-twilio-signature'];
+  const url = `${process.env.FRONTEND_ORIGIN}/webhooks/twilio/sms`; // must match configured webhook URL
+  const params = req.body;
+
+  const valid = twilio.validateRequest(TWILIO_AUTH_TOKEN, signature, url, params);
+  if (!valid) return res.status(403).send('Invalid signature');
+
+  // Process delivery or inbound SMS
+  const to = params.To;
+  const status = params.MessageStatus || params.Body;
+  const member = await Member.findOne({ phone: to });
+  if (member) {
+    member.audits.push({ action: 'twilio_webhook', actor: 'twilio', details: JSON.stringify(params) });
+    await member.save();
+  }
+
+  res.status(200).send('OK');
+});
+
+module.exports = router;
+```
+
+**Wire into `server.js`**
+```js
+const twilioWebhook = require('./routes/webhooks-twilio');
+app.use('/webhooks', twilioWebhook);
+```
+
+**Notes**
+- Ensure the `url` used in `validateRequest` exactly matches the public webhook URL registered in Twilio.
+- For Twilio Messaging Service, verify `X-Twilio-Signature` header.
+
+### Safaricom M‑Pesa callback verification pattern
+
+Safaricom sandbox callbacks do not include a signature header you can verify cryptographically. In production, use the following defensive pattern:
+
+- **Validate source IP**: Safaricom publishes callback IP ranges; allow only those IPs.
+- **Validate payload structure**: check expected fields and `ResultCode`.
+- **Idempotency**: check `MpesaReceiptNumber` to avoid double processing.
+- **HMAC if available**: if Safaricom provides a signature header in your merchant account, verify it.
+
+**Example IP whitelist middleware**
+
+```js
+// middleware/verifyMpesaSource.js
+const allowed = (process.env.MPESA_ALLOWED_IPS || '').split(',').map(s => s.trim());
+
+module.exports = function verifyMpesaSource(req, res, next) {
+  const ip = req.ip || req.headers['x-forwarded-for'] || req.connection.remoteAddress;
+  if (allowed.length && !allowed.includes(ip)) {
+    return res.status(403).json({ error: 'Forbidden' });
+  }
+  next();
+};
+```
+
+**Use in `routes/payments.js`**
+```js
+const verifyMpesaSource = require('../middleware/verifyMpesaSource');
+router.post('/mpesa/callback', verifyMpesaSource, async (req, res) => { ... });
+```
+
+**Env**
+```
+MPESA_ALLOWED_IPS=41.89.XXX.XXX,41.90.XXX.XXX
+```
+
+**Notes**
+- Confirm Safaricom’s callback IP ranges with their docs and update regularly.
+- Log and alert on callbacks from unknown IPs.
+
+---
+
+## 4 3DS enforcement and reCAPTCHA fallback
+
+### 3DS enforcement
+- Server already requests `request_three_d_secure: 'automatic'` when creating PaymentIntents.
+- Add a **policy**: for transactions flagged by velocity or risk, require 3DS explicitly by setting `request_three_d_secure: 'any'` and return the client secret so the client will run the 3DS challenge.
+
+**Server snippet (modify payments-stripe route)**
+
+```js
+// inside create-payment-intent route, after velocity checks
+let request3ds = 'automatic';
+if (suspicious) { // suspicious determined by velocity or device fingerprint
+  request3ds = 'any';
+}
+
+const paymentIntent = await stripe.paymentIntents.create({
+  amount: Math.round(amount),
+  currency,
+  metadata: { memberId, actor: req.user?.id || 'system' },
+  payment_method_options: { card: { request_three_d_secure: request3ds } }
+}, { idempotencyKey: idempotencyKey || undefined });
+```
+
+**Client** uses `stripe.confirmCardPayment(clientSecret)` which will trigger 3DS challenge if required.
+
+### reCAPTCHA fallback
+- Use Google reCAPTCHA v3 or v2 invisible to challenge suspicious flows (high velocity, many failed attempts).
+- Server verifies token with Google and enforces challenge if score low.
+
+**Server middleware** `middleware/recaptcha.js`
+
+```js
+// middleware/recaptcha.js
+const axios = require('axios');
+
+module.exports = async function verifyRecaptcha(req, res, next) {
+  const token = req.body.recaptchaToken || req.headers['x-recaptcha-token'];
+  if (!token) return res.status(400).json({ error: 'recaptcha token required' });
+
+  try {
+    const resp = await axios.post(`https://www.google.com/recaptcha/api/siteverify?secret=${process.env.RECAPTCHA_SECRET_KEY}&response=${token}`);
+    const data = resp.data;
+    if (!data.success) return res.status(403).json({ error: 'recaptcha failed' });
+
+    // For v3, check score threshold
+    if (data.score !== undefined && data.score < (parseFloat(process.env.RECAPTCHA_MIN_SCORE || '0.5'))) {
+      return res.status(403).json({ error: 'recaptcha low score' });
+    }
+
+    next();
+  } catch (err) {
+    return res.status(500).json({ error: 'recaptcha verification error' });
+  }
+};
+```
+
+**Usage**
+- When velocity rules flag a request, require the client to obtain a `recaptchaToken` and include it in the payment request; call `verifyRecaptcha` before creating PaymentIntent.
+
+**Env**
+```
+RECAPTCHA_SECRET_KEY=your_recaptcha_secret
+RECAPTCHA_MIN_SCORE=0.5
+```
+
+**Client**
+- Integrate reCAPTCHA on the payment page and send `recaptchaToken` to server when requested.
+
+---
+
+## 5 Client Stripe Elements checkout with reCAPTCHA and 3DS handling
+
+**File** `src/components/Checkout.jsx`
+
+```jsx
+import React, { useState } from 'react';
+import { loadStripe } from '@stripe/stripe-js';
+import { Elements, CardElement, useStripe, useElements } from '@stripe/react-stripe-js';
+import axios from 'axios';
+
+const stripePromise = loadStripe(process.env.REACT_APP_STRIPE_PUBLISHABLE_KEY);
+
+function CheckoutForm({ memberId, token }) {
+  const stripe = useStripe();
+  const elements = useElements();
+  const [processing, setProcessing] = useState(false);
+
+  async function handleSubmit(e) {
+    e.preventDefault();
+    setProcessing(true);
+
+    // Optionally get recaptcha token if server asked
+    let recaptchaToken = null;
+    if (window.grecaptcha) {
+      recaptchaToken = await window.grecaptcha.execute(process.env.REACT_APP_RECAPTCHA_SITE_KEY, { action: 'payment' });
+    }
+
+    // Create PaymentIntent on server
+    const res = await axios.post('/api/payments/stripe/create-payment-intent', {
+      memberId,
+      amount: 5000,
+      deviceFingerprint: 'device_hash_here',
+      recaptchaToken
+    }, { headers: { Authorization: `Bearer ${token}` } });
+
+    const clientSecret = res.data.clientSecret;
+
+    const result = await stripe.confirmCardPayment(clientSecret, {
+      payment_method: { card: elements.getElement(CardElement) }
+    });
+
+    if (result.error) {
+      alert('Payment failed: ' + result.error.message);
+    } else if (result.paymentIntent && result.paymentIntent.status === 'succeeded') {
+      alert('Payment succeeded');
+    }
+    setProcessing(false);
+  }
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <CardElement />
+      <button disabled={!stripe || processing}>Pay</button>
+    </form>
+  );
+}
+
+export default function CheckoutWrapper(props) {
+  return (
+    <Elements stripe={stripePromise}>
+      <CheckoutForm {...props} />
+    </Elements>
+  );
+}
+```
+
+**Notes**
+- Include reCAPTCHA script on the page and call `grecaptcha.execute` only when server indicates it’s required or always for v3.
+- Use `idempotencyKey` header for retries.
+
+---
+
+## 6 Monitoring, metrics, and health checks
+
+**Redis health check snippet**
+
+```js
+// lib/redisHealth.js
+const { redis } = require('./velocity');
+
+async function checkRedis() {
+  try {
+    const pong = await redis.ping();
+    return pong === 'PONG';
+  } catch (err) {
+    return false;
+  }
+}
+
+module.exports = { checkRedis };
+```
+
+**Prometheus metrics**
+- Expose a `/metrics` endpoint using `prom-client` and track:
+  - `http_requests_total` by route and status
+  - `payment_attempts_total` and `payment_failures_total`
+  - `velocity_blocks_total`
+  - `redis_up` gauge
+
+**Quick example**
+```bash
+npm install prom-client
+```
+
+```js
+// metrics.js
+const client = require('prom-client');
+const collectDefaultMetrics = client.collectDefaultMetrics;
+collectDefaultMetrics();
+
+const httpRequests = new client.Counter({ name: 'http_requests_total', help: 'Total HTTP requests' });
+module.exports = { client, httpRequests };
+```
+
+Expose `client.register.metrics()` at `/metrics` and secure it behind auth or IP allowlist.
+
+---
+
+## 7 Operational and security checklist
+
+**Secrets**
+- Move all secrets to a secrets manager. Rotate monthly or on suspicion of compromise.
+
+**PCI**
+- Use Stripe Elements or Checkout so card data never touches your servers.
+- Keep webhook secret safe and rotate if leaked.
+- Maintain SAQ documentation and run quarterly scans if required.
+
+**TLS**
+- Enforce TLS 1.2+; use HSTS; terminate TLS at a managed load balancer or Nginx.
+- Automate certificate renewal.
+
+**2FA**
+- Use KMS for 2FA secret encryption.
+- Provide backup codes and a secure recovery flow.
+
+**Fraud**
+- Tune velocity limits after observing traffic.
+- Use processor ML tools (Stripe Radar) and enable 3DS for high risk.
+- Block suspicious IPs and require reCAPTCHA.
+
+**Webhooks**
+- Verify signatures for Stripe and Twilio.
+- Whitelist Safaricom IPs and validate payloads.
+- Implement idempotency and store external receipt IDs.
+
+**Logging and monitoring**
+- Use structured logs, mask PII, and ship logs to a central system.
+- Alert on high rates of failed payments, many velocity blocks, or webhook failures.
+
+**Backups and recovery**
+- Daily DB backups and weekly restore tests.
+- Immutable audit export for compliance.
+
+**Pen testing**
+- Schedule a third‑party penetration test before production launch.
+
+---
+
+## 8 Deployment checklist and next steps
+
+1. **Add env vars** to secrets manager and update `.env` for local dev.  
+2. **Run docker-compose** locally and test flows: signup, login, 2FA setup, Stripe test payments (use Stripe test cards), M‑Pesa sandbox STK, Twilio test webhooks.  
+3. **Register webhooks** in Stripe and Twilio dashboards and set correct public URLs. Use ngrok for local testing.  
+4. **Enable monitoring** and alerts for payment failures and velocity blocks.  
+5. **Run security scans** and fix findings.  
+6. **Go live** behind a WAF and managed DB/Redis with TLS and authentication.
+
+---
+
+If you want, I’ll now:
+- generate the **Prometheus metrics endpoint** and full `Dockerfile` + CI/CD pipeline snippet, or  
+- produce the **React checkout + 2FA UI** as a small repo scaffold, or  
+- add **backup code** for audit export to an immutable store.
+
+Which of those should I deliver next?
